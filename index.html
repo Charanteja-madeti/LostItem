@@ -1,0 +1,303 @@
+# --------------------------------------
+# FILE: app.py
+# --------------------------------------
+import os
+from flask import Flask, render_template, request, redirect, url_for, flash
+from flask_sqlalchemy import SQLAlchemy
+from flask_bcrypt import Bcrypt
+from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+from werkzeug.utils import secure_filename
+from datetime import date
+
+# Initialize app
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'supersecretkey'
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///lostfound.db'
+app.config['UPLOAD_FOLDER'] = 'static/images'
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024  # 2MB max image
+
+db = SQLAlchemy(app)
+bcrypt = Bcrypt(app)
+login_manager = LoginManager(app)
+login_manager.login_view = 'login'
+
+# ---------------------------
+# Database models
+# ---------------------------
+class User(db.Model, UserMixin):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(50), unique=True, nullable=False)
+    email = db.Column(db.String(50), unique=True, nullable=False)
+    password = db.Column(db.String(100), nullable=False)
+    is_admin = db.Column(db.Boolean, default=False)
+
+class Item(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(100), nullable=False)
+    description = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(10), nullable=False)  # Lost or Found
+    category = db.Column(db.String(50), nullable=False)
+    location = db.Column(db.String(100), nullable=False)
+    date_report = db.Column(db.Date, default=date.today)
+    image_filename = db.Column(db.String(100))
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'))
+
+@login_manager.user_loader
+def load_user(user_id):
+    return User.query.get(int(user_id))
+
+# ---------------------------
+# Routes
+# ---------------------------
+@app.route('/')
+def home():
+    search = request.args.get('search')
+    if search:
+        items = Item.query.filter((Item.title.contains(search)) | 
+                                  (Item.category.contains(search)) |
+                                  (Item.location.contains(search))).all()
+    else:
+        items = Item.query.all()
+    return render_template('index.html', items=items)
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        hashed_password = bcrypt.generate_password_hash(request.form['password']).decode('utf-8')
+        user = User(username=request.form['username'], email=request.form['email'], password=hashed_password)
+        db.session.add(user)
+        db.session.commit()
+        flash('Account created! Please login.', 'success')
+        return redirect(url_for('login'))
+    return render_template('register.html')
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        user = User.query.filter_by(email=request.form['email']).first()
+        if user and bcrypt.check_password_hash(user.password, request.form['password']):
+            login_user(user)
+            flash('Login Successful!', 'success')
+            return redirect(url_for('home'))
+        else:
+            flash('Login Failed. Check email/password.', 'danger')
+    return render_template('login.html')
+
+@app.route('/logout')
+@login_required
+def logout():
+    logout_user()
+    flash('Logged out.', 'info')
+    return redirect(url_for('home'))
+
+@app.route('/add_item', methods=['GET', 'POST'])
+@login_required
+def add_item():
+    if request.method == 'POST':
+        file = request.files['image']
+        filename = None
+        if file:
+            filename = secure_filename(file.filename)
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+        item = Item(
+            title=request.form['title'],
+            description=request.form['description'],
+            status=request.form['status'],
+            category=request.form['category'],
+            location=request.form['location'],
+            image_filename=filename,
+            user_id=current_user.id
+        )
+        db.session.add(item)
+        db.session.commit()
+        flash('Item added successfully!', 'success')
+        return redirect(url_for('home'))
+    return render_template('add_item.html')
+
+@app.route('/item/<int:item_id>')
+def item_details(item_id):
+    item = Item.query.get_or_404(item_id)
+    user = User.query.get(item.user_id)
+    return render_template('item_details.html', item=item, user=user)
+
+@app.route('/dashboard')
+@login_required
+def dashboard():
+    if not current_user.is_admin:
+        flash("Access denied!", "danger")
+        return redirect(url_for('home'))
+    items = Item.query.all()
+    return render_template('dashboard.html', items=items)
+
+# ---------------------------
+# Run the app
+# ---------------------------
+if __name__ == '__main__':
+    os.makedirs('static/images', exist_ok=True)
+    db.create_all()
+
+    # Create default admin user
+    admin_email = "admin@example.com"
+    admin_password = "Admin@123"
+    admin = User.query.filter_by(email=admin_email).first()
+    if not admin:
+        hashed_password = bcrypt.generate_password_hash(admin_password).decode('utf-8')
+        admin = User(username="Admin", email=admin_email, password=hashed_password, is_admin=True)
+        db.session.add(admin)
+        db.session.commit()
+        print(f"Admin user created! Email: {admin_email}, Password: {admin_password}")
+    else:
+        print("Admin user already exists.")
+
+    app.run(debug=True)
+
+# --------------------------------------
+# Templates (Place in 'templates/' folder)
+# --------------------------------------
+
+# base.html
+"""
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Lost & Found</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <nav>
+        <a href="{{ url_for('home') }}">Home</a>
+        {% if current_user.is_authenticated %}
+            <a href="{{ url_for('add_item') }}">Add Item</a>
+            <a href="{{ url_for('logout') }}">Logout</a>
+            {% if current_user.is_admin %}
+                <a href="{{ url_for('dashboard') }}">Dashboard</a>
+            {% endif %}
+        {% else %}
+            <a href="{{ url_for('login') }}">Login</a>
+            <a href="{{ url_for('register') }}">Register</a>
+        {% endif %}
+    </nav>
+    <div class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="{{ category }}">{{ message }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+        {% block content %}{% endblock %}
+    </div>
+</body>
+</html>
+"""
+
+# index.html
+"""
+{% extends 'base.html' %}
+{% block content %}
+<h1>Lost & Found Items</h1>
+<form method="get">
+    <input type="text" name="search" placeholder="Search by title/category/location">
+    <input type="submit" value="Search">
+</form>
+<ul>
+{% for item in items %}
+    <li>
+        <a href="{{ url_for('item_details', item_id=item.id) }}">
+            {{ item.title }} ({{ item.status }}) - {{ item.location }}
+        </a>
+    </li>
+{% endfor %}
+</ul>
+{% endblock %}
+"""
+
+# register.html
+"""
+{% extends 'base.html' %}
+{% block content %}
+<h2>Register</h2>
+<form method="post">
+    Username: <input type="text" name="username" required><br>
+    Email: <input type="email" name="email" required><br>
+    Password: <input type="password" name="password" required><br>
+    <input type="submit" value="Register">
+</form>
+{% endblock %}
+"""
+
+# login.html
+"""
+{% extends 'base.html' %}
+{% block content %}
+<h2>Login</h2>
+<form method="post">
+    Email: <input type="email" name="email" required><br>
+    Password: <input type="password" name="password" required><br>
+    <input type="submit" value="Login">
+</form>
+{% endblock %}
+"""
+
+# add_item.html
+"""
+{% extends 'base.html' %}
+{% block content %}
+<h2>Add Lost/Found Item</h2>
+<form method="post" enctype="multipart/form-data">
+    Title: <input type="text" name="title" required><br>
+    Description: <textarea name="description" required></textarea><br>
+    Status: 
+    <select name="status">
+        <option>Lost</option>
+        <option>Found</option>
+    </select><br>
+    Category: <input type="text" name="category" required><br>
+    Location: <input type="text" name="location" required><br>
+    Image: <input type="file" name="image"><br>
+    <input type="submit" value="Add Item">
+</form>
+{% endblock %}
+"""
+
+# item_details.html
+"""
+{% extends 'base.html' %}
+{% block content %}
+<h2>{{ item.title }}</h2>
+<p>Status: {{ item.status }}</p>
+<p>Category: {{ item.category }}</p>
+<p>Location: {{ item.location }}</p>
+<p>Description: {{ item.description }}</p>
+<p>Reported By: {{ user.username }}</p>
+{% if item.image_filename %}
+    <img src="{{ url_for('static', filename='images/' + item.image_filename) }}" width="300">
+{% endif %}
+{% endblock %}
+"""
+
+# dashboard.html
+"""
+{% extends 'base.html' %}
+{% block content %}
+<h2>Admin Dashboard</h2>
+<ul>
+{% for item in items %}
+    <li>{{ item.title }} ({{ item.status }}) - {{ item.location }} - Reported by User ID: {{ item.user_id }}</li>
+{% endfor %}
+</ul>
+{% endblock %}
+"""
+
+# style.css (place in static folder)
+"""
+body { font-family: Arial, sans-serif; margin:0; padding:0; }
+nav { background:#333; padding:10px; }
+nav a { color:white; margin-right:10px; text-decoration:none; }
+.container { padding:20px; }
+input, select, textarea { margin:5px 0; width: 300px; }
+img { margin-top:10px; }
+.success { color: green; }
+.danger { color: red; }
+.info { color: blue; }
+"""  how to save this
